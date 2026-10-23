@@ -113,11 +113,80 @@ class TestCacheControllerResponse:
         cc.cache_response(self.req(), resp)
         assert not cc.cache.get(cache_url)
 
+    def test_cache_control_directives_case_insensitive(self, cc):
+        now = time.strftime(TIME_FMT, time.gmtime())
+        resp = self.resp({"cache-control": "No-Store, max-age=3600", "date": now})
+
+        cc.cache_response(self.req(), resp)
+
+        assert not cc.cache.set.called
+
     def test_cache_response_no_store_with_etag(self, cc):
         resp = self.resp({"cache-control": "no-store", "ETag": "jfd9094r808"})
         cc.cache_response(self.req(), resp)
 
         assert not cc.cache.set.called
+
+    def test_cache_response_expires_in_future(self, cc):
+        now = time.time()
+        resp = self.resp(
+            {
+                "date": time.strftime(TIME_FMT, time.gmtime(now)),
+                "expires": time.strftime(TIME_FMT, time.gmtime(now + 3600)),
+            }
+        )
+        cc.cache_response(self.req(), resp)
+
+        cc.cache.set.assert_called_with(self.url, ANY, expires=3600)
+
+    @pytest.mark.parametrize(
+        "expires",
+        [
+            # RFC 9111 4.2.1: freshness lifetime is Expires - Date, which the
+            # origin is free to make negative to force revalidation.
+            "past",
+            # RFC 9111 5.3: an invalid Expires means "already expired".
+            "0",
+            "garbage",
+        ],
+    )
+    def test_cache_response_expires_in_past_not_cached(self, cc, expires):
+        now = time.time()
+        if expires == "past":
+            expires = time.strftime(TIME_FMT, time.gmtime(now - 3600))
+        resp = self.resp(
+            {"date": time.strftime(TIME_FMT, time.gmtime(now)), "expires": expires}
+        )
+        cc.cache_response(self.req(), resp)
+
+        assert not cc.cache.set.called
+
+    def test_cache_response_expires_in_past_purges_existing_entry(self):
+        now = time.time()
+        cache = DictCache({self.url: b"stale"})
+        cc = CacheController(cache, serializer=Mock())
+
+        resp = self.resp(
+            {
+                "date": time.strftime(TIME_FMT, time.gmtime(now)),
+                "expires": time.strftime(TIME_FMT, time.gmtime(now - 3600)),
+            }
+        )
+        cc.cache_response(self.req(), resp)
+
+        assert cc.cache.get(self.url) is None
+
+    @pytest.mark.parametrize("expires_time", [0, -1, -3600])
+    def test_cache_set_never_passes_non_positive_expires(self, cc, expires_time):
+        """``_cache_set`` is the only chokepoint into ``BaseCache.set``.
+
+        Backends may therefore assume ``expires`` is either None or strictly
+        positive; a non-positive deadline must purge instead of store.
+        """
+        cc._cache_set(self.url, self.req(), self.resp(), b"testing", expires_time)
+
+        assert not cc.cache.set.called
+        cc.cache.delete.assert_called_with(self.url)
 
     def test_no_cache_with_vary_star(self, cc):
         # Vary: * indicates that the response can never be served
@@ -126,6 +195,21 @@ class TestCacheControllerResponse:
         cc.cache_response(self.req(), resp)
 
         assert not cc.cache.set.called
+
+    def test_cache_response_preserves_userinfo_case(self):
+        cache = DictCache({})
+        cc = CacheController(cache)
+        url = "http://Alice:Secret@localhost/"
+        req = DummyRequest(url=url, headers={})
+        resp = DummyResponse(status=200, headers={"ETag": "xyz"})
+        cc.cache_response(req, resp, b"")
+
+        req = DummyRequest(
+            url="http://alice:secret@localhost/", headers={"if-match": "xyz"}
+        )
+        result = cc.conditional_headers(req)
+
+        assert not result
 
     def test_update_cached_response_no_local_cache(self):
         """
@@ -280,6 +364,14 @@ class TestCacheControlRequest:
         earlier = time.time() - 3700  # epoch - 1h01m40s
         now = time.strftime(TIME_FMT, time.gmtime(earlier))
         resp = Mock(headers={"cache-control": "max-age=3600", "date": now}, status=200)
+        self.c.cache = DictCache({self.url: resp})
+        r = self.req({})
+        assert not r
+
+    def test_cache_request_unfresh_permanent_redirect(self):
+        earlier = time.time() - 3600
+        date = time.strftime(TIME_FMT, time.gmtime(earlier))
+        resp = Mock(headers={"cache-control": "max-age=1", "date": date}, status=301)
         self.c.cache = DictCache({self.url: resp})
         r = self.req({})
         assert not r

@@ -70,7 +70,8 @@ class CacheController:
             raise Exception("Only absolute URIs are allowed. uri = %s" % uri)
 
         scheme = scheme.lower()
-        authority = authority.lower()
+        userinfo, separator, host = authority.rpartition("@")
+        authority = f"{userinfo}{separator}{host.lower()}"
 
         if not path:
             path = "/"
@@ -112,7 +113,7 @@ class CacheController:
                 continue
 
             parts = cc_directive.split("=", 1)
-            directive = parts[0].strip()
+            directive = parts[0].strip().lower()
 
             try:
                 typ, required = known_directives[directive]
@@ -190,23 +191,11 @@ class CacheController:
         if not resp:
             return False
 
-        # If we have a cached permanent redirect, return it immediately. We
-        # don't need to test our response for other headers b/c it is
-        # intrinsically "cacheable" as it is Permanent.
-        #
-        # See:
-        #   https://tools.ietf.org/html/rfc7231#section-6.4.2
-        #
-        # Client can try to refresh the value by repeating the request
-        # with cache busting headers as usual (ie no-cache).
-        if int(resp.status) in PERMANENT_REDIRECT_STATUSES:
-            msg = (
-                "Returning cached permanent redirect response "
-                "(ignoring date and etag information)"
-            )
-            logger.debug(msg)
-            return resp
-
+        # Apply normal freshness checks to every cached response. In the case
+        # of permanent redirects, RFC 9110 sections 15.4.2 and 15.4.9 permit
+        # heuristic caching, but RFC 9111 section 4.2.2 requires explicit
+        # expiration to take precedence. The redirect fallback below is used
+        # only when neither max-age nor Expires provides an expiration.
         headers: CaseInsensitiveDict[str] = CaseInsensitiveDict(resp.headers)
         if not headers or "date" not in headers:
             if "etag" not in headers:
@@ -248,6 +237,12 @@ class CacheController:
                 expire_time = calendar.timegm(expires[:6]) - date
                 freshness_lifetime = max(0, expire_time)
                 logger.debug("Freshness lifetime from expires: %i", freshness_lifetime)
+
+        # Permanent redirects are heuristically cacheable when the response
+        # does not provide an explicit freshness lifetime.
+        elif int(resp.status) in PERMANENT_REDIRECT_STATUSES:
+            logger.debug("Returning cached permanent redirect response")
+            return resp
 
         # Determine if we are setting freshness limit in the
         # request. Note, this overrides what was in the response.
@@ -301,9 +296,14 @@ class CacheController:
         body: bytes | None = None,
         expires_time: int | None = None,
     ) -> None:
+        """Store the data in the cache.
         """
-        Store the data in the cache.
-        """
+        if expires_time is not None and expires_time <= 0:
+            # Already stale on arrival
+            logger.debug("Purging cached response: expires in the past")
+            self.cache.delete(cache_url)
+            return
+
         if isinstance(self.cache, SeparateBodyBaseCache):
             # We pass in the body separately; just put a placeholder empty
             # string in the metadata.
@@ -452,11 +452,15 @@ class CacheController:
             elif "expires" in response_headers:
                 if response_headers["expires"]:
                     expires = parsedate_tz(response_headers["expires"])
-                    if expires is not None:
-                        expires_time = calendar.timegm(expires[:6]) - date
+                    if expires is None:
+                        # https://tools.ietf.org/html/rfc9111#section-5.3: an
+                        # invalid Expires must be read as a time in the past.
+                        expires_time = 0
                     else:
-                        expires_time = None
+                        expires_time = calendar.timegm(expires[:6]) - date
 
+                    # A non-positive lifetime here means the response arrived
+                    # stale
                     logger.debug(
                         "Caching b/c of expires header. expires in {} seconds".format(
                             expires_time
